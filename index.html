@@ -398,7 +398,19 @@ function setConn(state){
   if(!on){setGauge(0,0);setFan(0)}
 }
 const canAuto=!!(navigator.bluetooth&&navigator.bluetooth.getDevices);
-let connecting=false,retryT=null,autoOK=false;
+let connecting=false,retryT=null,autoOK=false,fails=0,fromMem=false;
+/* Chrome Android ne se connecte à un appareil « mémorisé » que s'il l'a vu émettre récemment :
+   on écoute ses annonces Bluetooth (8 s maxi) avant de tenter la connexion. */
+function waitAdv(d,ms){
+  if(!d.watchAdvertisements)return Promise.resolve(false);
+  const ac=new AbortController();
+  return new Promise(res=>{
+    const t=setTimeout(()=>{ac.abort();res(false)},ms);
+    d.addEventListener('advertisementreceived',()=>{clearTimeout(t);ac.abort();res(true)},{once:true});
+    d.watchAdvertisements({signal:ac.signal}).catch(()=>{clearTimeout(t);res(false)});
+  });
+}
+const withTimeout=(p,ms)=>Promise.race([p,new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),ms))]);
 function lsGet(k){try{return localStorage.getItem(k)}catch(e){return null}}
 function lsSet(k,v){try{localStorage.setItem(k,v)}catch(e){}}
 function useDevice(d){dev=d;dev.addEventListener('gattserverdisconnected',onDisc);lsSet('ventiloDev',d.id)}
@@ -410,7 +422,7 @@ async function autoStart(){
     const list=(await navigator.bluetooth.getDevices()).filter(d=>(d.name||'').startsWith('Ventilo'));
     if(!list.length)return showAutoHelp();
     const want=lsGet('ventiloDev');
-    useDevice(list.find(d=>d.id===want)||list[0]);autoOK=true;showAutoHelp();
+    useDevice(list.find(d=>d.id===want)||list[0]);autoOK=true;fromMem=true;showAutoHelp();
     wantConn=true;connect();
   }catch(e){console.warn(e);showAutoHelp()}
 }
@@ -426,7 +438,10 @@ async function connect(){
   try{
     if(!dev){useDevice(await navigator.bluetooth.requestDevice({filters:[{services:[SVC]}]}))}
     wantConn=true;setConn('wait');$('lbl').textContent='Connexion…';
-    const srv=await dev.gatt.connect(),svc=await srv.getPrimaryService(SVC);
+    if((fails>0||fromMem)&&dev.watchAdvertisements){$('lbl').textContent='Recherche du ventilo…';await waitAdv(dev,8000);$('lbl').textContent='Connexion…'}
+    let srv;
+    try{srv=await withTimeout(dev.gatt.connect(),12000)}catch(e){try{dev.gatt.disconnect()}catch(_){};throw e}
+    const svc=await srv.getPrimaryService(SVC);
     chState=await svc.getCharacteristic(U(2));chCmd=await svc.getCharacteristic(U(3));
     chCfg=await svc.getCharacteristic(U(4));chScan=await svc.getCharacteristic(U(5));
     chProf=await svc.getCharacteristic(U(6));
@@ -441,18 +456,31 @@ async function connect(){
     $('devName').textContent=nm;
     showState(await gatt(()=>chState.readValue()));
     await readCfg();
-    connecting=false;
+    connecting=false;fails=0;
+    $('cbig').textContent='Connecter le ventilo';
   }catch(e){
     console.warn(e);connecting=false;
     if(e.name==='NotFoundError'){setConn('off');$('lbl').textContent='Aucun ventilo choisi';return}
+    fails++;
     setConn('wait');$('lbl').textContent='Ventilo injoignable, nouvel essai…';
+    if(fails>=2){$('cbig').hidden=false;$('cbig').textContent='Choisir le ventilo dans la liste'}
     if(wantConn)retry(3000);
   }
+}
+/* Secours : rouvrir la liste de Chrome si la reconnexion automatique n'aboutit pas */
+async function forcePick(){
+  try{
+    const d=await navigator.bluetooth.requestDevice({filters:[{services:[SVC]}]});
+    clearTimeout(retryT);useDevice(d);fails=0;fromMem=false;wantConn=true;connecting=false;connect();
+  }catch(e){if(e.name!=='NotFoundError')console.warn(e)}
 }
 function onDisc(){chState=chCmd=chCfg=chScan=chProf=null;setConn(wantConn?'wait':'off');$('lbl').textContent=wantConn?'Connexion perdue, reconnexion…':'Déconnecté';if(wantConn)retry(1500)}
 /* Retour sur la page (après être passé dans une autre appli) : reconnexion immédiate */
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&dev&&wantConn&&!(dev.gatt.connected&&chCmd))retry(100)});
-$('cbtn').onclick=$('cbig').onclick=()=>{if(dev&&dev.gatt.connected)location.hash='#reglages';else connect()};
+$('cbtn').onclick=$('cbig').onclick=()=>{
+  if(dev&&dev.gatt.connected&&chCmd){location.hash='#reglages';return}
+  if(!dev||fails>=2)forcePick();else connect();
+};
 $('disc').onclick=()=>{wantConn=false;clearTimeout(retryT);if(dev&&dev.gatt.connected)dev.gatt.disconnect()};
 
 /* ---------- état (12 octets) ---------- */
