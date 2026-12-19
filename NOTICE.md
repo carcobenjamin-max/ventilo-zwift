@@ -22,6 +22,8 @@ Ce boîtier règle la vitesse de ton ventilateur depuis ton téléphone. Il peut
 3. Appuie sur **Connecter**, choisis **Ventilo-Zwift-XXXX** dans la liste. Accepte « Appareils à proximité » si Chrome le demande.
 4. Menu ⋮ de Chrome → **Ajouter à l'écran d'accueil** : l'appli s'ouvre ensuite comme une vraie appli.
 
+**Connexion automatique (conseillé)** : pour que l'appli retrouve le ventilo toute seule sans repasser par la liste, active dans Chrome (`chrome://flags`) les options *Web Bluetooth new permissions backend* et *Experimental Web Platform features*, puis relance Chrome. L'aide s'affiche aussi dans Réglages.
+
 ## Les 3 modes
 
 | Mode | Fonctionnement |
@@ -32,6 +34,7 @@ Ce boîtier règle la vitesse de ton ventilateur depuis ton téléphone. Il peut
 
 - Au démarrage, le ventilo part à 100 % pendant 2 s pour se lancer, puis descend : c'est normal.
 - En auto, il monte vite et redescend lentement, pour que tu restes ventilé après un effort.
+- Boutons **− / +** autour de la jauge : en manuel, ±5 % de vitesse ; en Cardio ou Puissance, ils ajoutent ou retirent du vent (±5 % par appui) sans quitter le mode. « annuler » remet la correction à zéro.
 - Toucher le curseur repasse en manuel.
 - Une fois réglé, **le téléphone n'est plus nécessaire** : le boîtier se connecte tout seul à ta ceinture ou à ton home trainer.
 

@@ -84,6 +84,7 @@ const int      ZC_EDGE         = RISING;
 #define CMD_UUID   "8f1d0003-7c3b-4e5a-9a2b-5f6e7a8b9c0d"   // écriture commandes
 #define CFG_UUID   "8f1d0004-7c3b-4e5a-9a2b-5f6e7a8b9c0d"   // lecture / écriture réglages
 #define SCAN_UUID  "8f1d0005-7c3b-4e5a-9a2b-5f6e7a8b9c0d"   // notification résultats de recherche
+#define PROF_UUID  "8f1d0006-7c3b-4e5a-9a2b-5f6e7a8b9c0d"   // lecture liste des profils
 
 // Services standard des capteurs
 static const NimBLEUUID UUID_HRS ((uint16_t)0x180D), UUID_HRM ((uint16_t)0x2A37);  // cardio
@@ -95,10 +96,14 @@ enum : uint8_t {
   CMD_MANUAL = 0x01,   // [v]           vitesse manuelle 0..100 (passe en mode manuel)
   CMD_MODE   = 0x02,   // [m]           0 manuel, 1 cardio, 2 puissance
   CMD_MIN    = 0x03,   // [m]           minimum moteur 0..80
+  CMD_BOOST  = 0x04,   // [b int8]      correction -50..+50 % appliquée en mode auto (boutons − / +)
   CMD_SCAN   = 0x10,   // [slot]        recherche capteurs (0 cardio, 1 puissance)
   CMD_SCANOFF= 0x11,
-  CMD_SENSOR = 0x20,   // [slot][type][6 octets adresse]
-  CMD_FORGET = 0x21    // [slot]
+  CMD_SENSOR = 0x20,   // [slot][type][6 octets adresse]  (slot 0 = ceinture du profil actif)
+  CMD_FORGET = 0x21,   // [slot]
+  CMD_PROFILE= 0x30,   // [n]           active le profil n (le crée s'il est vide)
+  CMD_NAME   = 0x31,   // [n][nom]      renomme le profil n (12 octets maxi)
+  CMD_DELPROF= 0x32    // [n]           supprime le profil n
 };
 enum : uint8_t { MODE_MANUAL = 0, MODE_HR = 1, MODE_POWER = 2 };
 
@@ -122,12 +127,32 @@ struct Config {              // réglages modifiables depuis l'appli (9 octets s
   uint16_t pHi    = 280;     // puissance (W) à 100 %
   uint8_t  lowPct = 20;      // vitesse en bas de plage (0 = arrêt)
   uint8_t  avgSec = 10;      // lissage puissance (s)
-} cfg;
+};
+
+// Profils : un par personne. Chacun a son nom, ses plages et SA ceinture.
+// Le home trainer et le minimum moteur sont communs.
+const int NPROF = 4;
+struct Profile {
+  char    name[13];          // vide = profil inutilisé
+  Config  cfg;
+  uint8_t hrType;            // 0xFF = pas de ceinture
+  uint8_t hrAddr[6];
+};
+Profile prof[NPROF];
+uint8_t act = 0;             // profil actif (choisi dans l'appli ou par la ceinture détectée)
+#define CFG (prof[act].cfg)
+
+volatile uint32_t hrGen   = 1;     // change quand les ceintures ou le profil choisi changent
+volatile uint8_t  hrProf  = 0xFF;  // profil dont la ceinture est connectée
+volatile uint8_t  autoAct = 0xFF;  // demande de bascule de profil (ceinture détectée)
+
+
 
 uint8_t  mode       = MODE_MANUAL;
 uint8_t  manualPct  = 0;
 uint8_t  minPct     = MIN_PCT_DEFAULT;
 float    autoF      = 0;     // consigne auto après rampe
+int8_t   boost      = 0;     // correction manuelle en mode auto (−/+ de l'appli), remise à 0 au changement de mode
 uint8_t  uiPct      = 0;     // consigne appliquée 0..100 (échelle curseur)
 uint8_t  outPct     = 0;     // sortie gradateur réelle
 uint8_t  lastOut    = 255;
@@ -176,6 +201,21 @@ volatile uint16_t     phoneHandle = BLE_HS_CONN_HANDLE_NONE;
 struct Msg { uint8_t src; uint8_t len; uint8_t d[23]; };   // src : 0 commande, 1 réglages, 2 recherche
 QueueHandle_t cmdQueue;    // téléphone -> loop
 QueueHandle_t scanQueue;   // résultats de recherche -> loop -> téléphone
+
+// NB : l'IDE Arduino insère ses prototypes automatiques avant la PREMIÈRE fonction du fichier.
+// Tous les types (Msg, Profile, Slot…) doivent donc être déclarés avant elle.
+void handleMsg(const struct Msg& m);
+
+// ============================ PROFILS ======================================
+void resetProfile(int i, const char* name) {
+  prof[i] = Profile();
+  prof[i].cfg = Config();
+  memset(prof[i].name, 0, sizeof prof[i].name);
+  if (name) strncpy(prof[i].name, name, 12);
+  prof[i].hrType = 0xFF;
+  memset(prof[i].hrAddr, 0, 6);
+}
+bool profUsed(int i) { return prof[i].name[0] != 0; }
 
 // ============================ INTERRUPTIONS (inchangé) =====================
 static void IRAM_ATTR gateSet(bool on) {
@@ -297,7 +337,7 @@ void sampleSensors() {               // toutes les 250 ms
     else        { pwRing[pwIdx] = sl.value; pwIdx = (pwIdx + 1) % RING; if (pwN < RING) pwN++; }
   }
   hrAvg = ringAvg(hrRing, hrIdx, hrN, HR_AVG_S * 4);
-  pwAvg = ringAvg(pwRing, pwIdx, pwN, constrain(cfg.avgSec, 1, 30) * 4);
+  pwAvg = ringAvg(pwRing, pwIdx, pwN, constrain(CFG.avgSec, 1, 30) * 4);
 }
 
 void regulate(float dt) {            // toutes les 100 ms
@@ -307,8 +347,9 @@ void regulate(float dt) {            // toutes les 100 ms
   uint32_t age = sl.lastMs ? millis() - sl.lastMs : UINT32_MAX;
   float target;
   if (sl.connected && age < STALE_MS) {
-    target = (mode == MODE_HR) ? mapRange(hrAvg, cfg.hrLo, cfg.hrHi, cfg.lowPct)
-                               : mapRange(pwAvg, cfg.pLo,  cfg.pHi,  cfg.lowPct);
+    target = (mode == MODE_HR) ? mapRange(hrAvg, CFG.hrLo, CFG.hrHi, CFG.lowPct)
+                               : mapRange(pwAvg, CFG.pLo,  CFG.pHi,  CFG.lowPct);
+    target = constrain(target + boost, 0.0f, 100.0f);
   } else if (age < LOST_STOP_MS) {
     target = autoF;                  // mesure perdue depuis peu : on garde la vitesse
   } else {
@@ -330,26 +371,40 @@ void saveAll() {
   prefs.putUChar("mode", mode);
   prefs.putUChar("man", manualPct);
   prefs.putUChar("min", minPct);
-  prefs.putBytes("cfg", &cfg, sizeof cfg);
-  for (int s = 0; s < 2; s++) {
-    uint8_t b[7]; b[0] = slots[s].type; memcpy(b + 1, slots[s].addr, 6);
-    prefs.putBytes(s ? "pwA" : "hrA", b, 7);
-  }
+  prefs.putUChar("act", act);
+  char k[4] = "p0";
+  for (int i = 0; i < NPROF; i++) { k[1] = '0' + i; prefs.putBytes(k, &prof[i], sizeof(Profile)); }
+  uint8_t b[7]; b[0] = slots[1].type; memcpy(b + 1, slots[1].addr, 6);
+  prefs.putBytes("pwA", b, 7);
 }
 
 void loadAll() {
   mode      = prefs.getUChar("mode", MODE_MANUAL); if (mode > MODE_POWER) mode = MODE_MANUAL;
   manualPct = prefs.getUChar("man", 0);
   minPct    = prefs.getUChar("min", MIN_PCT_DEFAULT);
-  if (prefs.getBytesLength("cfg") == sizeof cfg) prefs.getBytes("cfg", &cfg, sizeof cfg);
-  for (int s = 0; s < 2; s++) {
+  for (int i = 0; i < NPROF; i++) resetProfile(i, nullptr);
+  if (prefs.getBytesLength("p0") == sizeof(Profile)) {
+    char k[4] = "p0";
+    for (int i = 0; i < NPROF; i++) {
+      k[1] = '0' + i;
+      if (prefs.getBytesLength(k) == sizeof(Profile)) prefs.getBytes(k, &prof[i], sizeof(Profile));
+      prof[i].name[12] = 0;
+    }
+  } else {                                   // 1er démarrage ou reprise de l'ancienne version
+    resetProfile(0, "Profil 1");
+    if (prefs.getBytesLength("cfg") == sizeof(Config)) prefs.getBytes("cfg", &prof[0].cfg, sizeof(Config));
     uint8_t b[7];
-    if (prefs.getBytes(s ? "pwA" : "hrA", b, 7) == 7) { slots[s].type = b[0]; memcpy(slots[s].addr, b + 1, 6); }
+    if (prefs.getBytes("hrA", b, 7) == 7) { prof[0].hrType = b[0]; memcpy(prof[0].hrAddr, b + 1, 6); }
   }
+  if (!profUsed(0) && !profUsed(1) && !profUsed(2) && !profUsed(3)) resetProfile(0, "Profil 1");
+  act = prefs.getUChar("act", 0);
+  if (act >= NPROF || !profUsed(act)) { act = 0; while (act < NPROF - 1 && !profUsed(act)) act++; }
+  uint8_t b[7];
+  if (prefs.getBytes("pwA", b, 7) == 7) { slots[1].type = b[0]; memcpy(slots[1].addr, b + 1, 6); }
 }
 
 // ============================ PAQUETS BLE ==================================
-void buildState(uint8_t* p) {      // 12 octets
+void buildState(uint8_t* p) {      // 15 octets
   uint32_t now = millis();
   bool hrFresh = slots[0].connected && slots[0].lastMs && now - slots[0].lastMs < STALE_MS;
   bool pwFresh = slots[1].connected && slots[1].lastMs && now - slots[1].lastMs < STALE_MS;
@@ -359,7 +414,7 @@ void buildState(uint8_t* p) {      // 12 octets
   p[3] = manualPct;
   p[4] = (zcOk << 0) | (kicking << 1) | (slots[0].connected << 2) | (slots[1].connected << 3) |
          (scanning << 4) | (hrFresh << 5) | (pwFresh << 6);
-  p[5] = ((slots[0].type != 0xFF) << 0) | ((slots[1].type != 0xFF) << 1) | (slots[1].isFtms << 2) |
+  p[5] = ((prof[act].hrType != 0xFF) << 0) | ((slots[1].type != 0xFF) << 1) | (slots[1].isFtms << 2) |
          (scanSlot << 3);
   uint16_t hr = slots[0].value;
   p[6] = hrFresh ? (uint8_t)(hr > 255 ? 255 : hr) : 0;
@@ -368,21 +423,38 @@ void buildState(uint8_t* p) {      // 12 octets
   uint16_t pa = pwFresh ? pwAvg : 0;
   p[9] = pa & 0xFF; p[10] = pa >> 8;
   p[11] = minPct;
+  p[12] = act;
+  p[13] = slots[0].connected ? hrProf : 0xFF;
+  p[14] = (uint8_t)boost;
 }
 
-void buildCfg(uint8_t* p) {        // 23 octets
-  p[0] = 1;                        // version
-  p[1] = cfg.hrLo; p[2] = cfg.hrHi;
-  p[3] = cfg.pLo & 0xFF; p[4] = cfg.pLo >> 8;
-  p[5] = cfg.pHi & 0xFF; p[6] = cfg.pHi >> 8;
-  p[7] = cfg.lowPct; p[8] = cfg.avgSec;
-  p[9] = slots[0].type;  memcpy(p + 10, slots[0].addr, 6);
+void buildCfg(uint8_t* p) {        // 36 octets : réglages du profil actif
+  const Profile& pr = prof[act];
+  p[0] = 2;                        // version
+  p[1] = pr.cfg.hrLo; p[2] = pr.cfg.hrHi;
+  p[3] = pr.cfg.pLo & 0xFF; p[4] = pr.cfg.pLo >> 8;
+  p[5] = pr.cfg.pHi & 0xFF; p[6] = pr.cfg.pHi >> 8;
+  p[7] = pr.cfg.lowPct; p[8] = pr.cfg.avgSec;
+  p[9] = pr.hrType;      memcpy(p + 10, pr.hrAddr, 6);
   p[16] = slots[1].type; memcpy(p + 17, slots[1].addr, 6);
+  p[23] = act;
+  memcpy(p + 24, pr.name, 12);
 }
 
+void buildProfiles(uint8_t* p) {   // 1 + 4 x 13 = 53 octets
+  p[0] = act;
+  for (int i = 0; i < NPROF; i++) {
+    p[1 + i * 13] = prof[i].hrType != 0xFF;
+    memcpy(p + 2 + i * 13, prof[i].name, 12);
+  }
+}
+
+NimBLECharacteristic* chProf = nullptr;
 void refreshCfgChar() {
-  uint8_t b[23]; buildCfg(b);
+  uint8_t b[36]; buildCfg(b);
   chCfg->setValue(b, sizeof b);
+  uint8_t q[53]; buildProfiles(q);
+  if (chProf) chProf->setValue(q, sizeof q);
 }
 
 // ============================ CALLBACKS SERVEUR ============================
@@ -434,6 +506,14 @@ class ScanCB : public NimBLEScanCallbacks {
 } scanCB;
 
 // ============================ CAPTEURS : CONNEXION =========================
+// Les adresses sont stockées dans l'ordre de getVal() (octet de poids faible en premier),
+// alors que le constructeur NimBLEAddress(tableau) attend l'ordre d'affichage : on retourne.
+static NimBLEAddress makeAddr(const uint8_t* le, uint8_t type) {
+  uint8_t be[6];
+  for (int i = 0; i < 6; i++) be[i] = le[5 - i];
+  return NimBLEAddress(be, type);
+}
+
 static int slotOfClient(NimBLEClient* c) {
   for (int s = 0; s < 2; s++) if (slots[s].client == c) return s;
   return -1;
@@ -516,16 +596,79 @@ static void manageSlot(int s) {
     sl.client->setConnectTimeout(4000);
     sl.client->setConnectionParams(24, 40, 0, 300);   // 30–50 ms, tolérant avec 3 liaisons
   }
-  NimBLEAddress a(addr, type);
-  if (!sl.client->connect(a)) return;                  // capteur éteint ou déjà pris
+  NimBLEAddress a = makeAddr(addr, type);
+  Serial.printf("Home trainer : essai %s… ", a.toString().c_str());
+  if (!sl.client->connect(a)) { Serial.printf("pas de réponse (err %d)\n", sl.client->getLastError()); return; }
   if (subscribeSlot(s, sl.client)) {
     sl.connected = true;
-    Serial.printf("Capteur %s connecté : %s%s\n", s ? "puissance" : "cardio",
-                  a.toString().c_str(), (s && sl.isFtms) ? " (FTMS)" : "");
+    Serial.printf("OK%s\n", sl.isFtms ? " (FTMS)" : " (Cycling Power)");
   } else {
     Serial.printf("Capteur %s : service introuvable\n", s ? "puissance" : "cardio");
     sl.client->disconnect();
   }
+}
+
+// Ceinture : on essaie celle du profil actif, et en alternance celles des autres profils.
+// La première ceinture qui répond désigne le profil (chacun a la sienne).
+static void manageHr() {
+  static uint32_t seenGen = 0, lastTry = 0, rot = 0;
+  static int curProf = -1;
+  Slot& sl = slots[0];
+  uint32_t gen = hrGen;
+  uint8_t a = act;
+
+  if (sl.client && sl.client->isConnected()) {
+    if (gen != seenGen) {               // profil changé à la main ou ceinture réaffectée
+      seenGen = gen;
+      bool still = false;
+      if (curProf >= 0) {
+        portENTER_CRITICAL(&slotMux);
+        still = prof[curProf].hrType != 0xFF && memcmp(prof[curProf].hrAddr, sl.addr, 6) == 0;
+        portEXIT_CRITICAL(&slotMux);
+      }
+      if (!still || curProf != a) { sl.client->disconnect(); sl.connected = false; hrProf = 0xFF; sl.lastMs = 0; lastTry = 0; return; }
+    }
+    sl.connected = true;
+    return;
+  }
+  sl.connected = false;
+  hrProf = 0xFF;
+  seenGen = gen;
+  if (scanning || millis() - lastTry < 3000) return;
+  lastTry = millis();
+
+  // Liste des profils qui ont une ceinture, le profil actif en premier
+  int list[NPROF], n = 0;
+  uint8_t addrs[NPROF][6], types[NPROF];
+  portENTER_CRITICAL(&slotMux);
+  for (int k = 0; k < NPROF; k++) {
+    int i = (a + k) % NPROF;
+    if (prof[i].name[0] && prof[i].hrType != 0xFF) { list[n] = i; types[n] = prof[i].hrType; memcpy(addrs[n], prof[i].hrAddr, 6); n++; }
+  }
+  portEXIT_CRITICAL(&slotMux);
+  if (n == 0) return;
+
+  int pick = 0;                          // profil actif une fois sur deux, les autres à tour de rôle
+  if (n > 1) pick = (list[0] != a) ? rot % n : ((rot % 2 == 0) ? 0 : 1 + (rot / 2) % (n - 1));
+  rot++;
+
+  if (!sl.client) {
+    sl.client = NimBLEDevice::createClient();
+    sl.client->setClientCallbacks(&clientCB, false);
+    sl.client->setConnectTimeout(3000);
+    sl.client->setConnectionParams(24, 40, 0, 300);
+  }
+  NimBLEAddress ad = makeAddr(addrs[pick], types[pick]);
+  Serial.printf("Ceinture : essai %s (profil %s)… ", ad.toString().c_str(), prof[list[pick]].name);
+  if (!sl.client->connect(ad)) { Serial.printf("pas de réponse (err %d)\n", sl.client->getLastError()); return; }
+  if (!subscribeSlot(0, sl.client)) { Serial.println("connectée mais service cardio introuvable"); sl.client->disconnect(); return; }
+  memcpy(sl.addr, addrs[pick], 6);
+  sl.type = types[pick];
+  curProf = list[pick];
+  hrProf = curProf;
+  sl.connected = true;
+  if (curProf != a) autoAct = curProf;     // la ceinture portée choisit le profil
+  Serial.printf("OK, profil %s\n", prof[curProf].name);
 }
 
 void sensorTask(void*) {
@@ -542,22 +685,35 @@ void sensorTask(void*) {
       sc->setWindow(60);
       scanning = sc->start(10000, false, true);        // 10 s
     }
-    manageSlot(0);
+    manageHr();
     manageSlot(1);
     vTaskDelay(pdMS_TO_TICKS(200));
   }
 }
 
 // ============================ COMMANDES ====================================
+void selectProfile(uint8_t n, bool manual) {
+  if (n == act) return;
+  act = n;
+  boost = 0;
+  hrN = 0;                                         // moyenne cardio repart de zéro
+  if (manual) hrGen = hrGen + 1;                   // la ceinture du nouveau profil est cherchée
+  markDirty();
+  refreshCfgChar();
+  Serial.printf("Profil actif : %s%s\n", prof[act].name, manual ? "" : " (ceinture détectée)");
+}
+
 void handleMsg(const Msg& m) {
   const uint8_t* d = m.d;
   if (m.src == 1) {                                    // écriture des réglages
-    if (m.len >= 9 && d[0] == 1) {
-      cfg.hrLo = d[1]; cfg.hrHi = max<uint8_t>(d[2], d[1] + 5);
-      cfg.pLo  = d[3] | (d[4] << 8);
-      cfg.pHi  = max<uint16_t>(d[5] | (d[6] << 8), cfg.pLo + 10);
-      cfg.lowPct = min<uint8_t>(d[7], 100);
-      cfg.avgSec = constrain(d[8], 1, 30);
+    if (m.len >= 9 && (d[0] == 1 || d[0] == 2)) {
+      if (m.len >= 10 && d[0] == 2 && d[9] != act) { refreshCfgChar(); return; }   // réglages d'un autre profil : ignorés
+      Config& c = CFG;
+      c.hrLo = d[1]; c.hrHi = max<uint8_t>(d[2], d[1] + 5);
+      c.pLo  = d[3] | (d[4] << 8);
+      c.pHi  = max<uint16_t>(d[5] | (d[6] << 8), c.pLo + 10);
+      c.lowPct = min<uint8_t>(d[7], 100);
+      c.avgSec = constrain(d[8], 1, 30);
       markDirty();
     }
     refreshCfgChar();
@@ -569,15 +725,32 @@ void handleMsg(const Msg& m) {
       if (m.len >= 2 && d[1] <= MODE_POWER && d[1] != mode) {
         mode = d[1];
         autoF = uiPct;                                 // pas de saut au changement de mode
+        boost = 0;
         if (mode == MODE_MANUAL) manualPct = uiPct;
         markDirty();
+      }
+      break;
+    case CMD_BOOST:
+      if (m.len >= 2 && mode != MODE_MANUAL) {
+        int nb = constrain((int)(int8_t)d[1], -50, 50);
+        autoF = constrain(autoF + (nb - boost), 0.0f, 100.0f);   // effet immédiat, sans attendre la rampe
+        boost = nb;
       }
       break;
     case CMD_MIN:    if (m.len >= 2) { minPct = min<uint8_t>(d[1], 80); lastOut = 255; markDirty(); } break;
     case CMD_SCAN:   if (m.len >= 2) { scanSlot = d[1] ? 1 : 0; scanRequest = true; scanning = true; } break;
     case CMD_SCANOFF: scanStopReq = true; break;
     case CMD_SENSOR:
-      if (m.len >= 9 && d[1] <= 1) {
+      if (m.len >= 9 && d[1] == 0) {                   // ceinture -> profil actif
+        portENTER_CRITICAL(&slotMux);
+        for (int i = 0; i < NPROF; i++)                // une ceinture n'appartient qu'à un profil
+          if (prof[i].hrType != 0xFF && memcmp(prof[i].hrAddr, d + 3, 6) == 0) { prof[i].hrType = 0xFF; memset(prof[i].hrAddr, 0, 6); }
+        prof[act].hrType = d[2]; memcpy(prof[act].hrAddr, d + 3, 6);
+        hrGen = hrGen + 1;
+        portEXIT_CRITICAL(&slotMux);
+        scanStopReq = true;
+        markDirty(); refreshCfgChar();
+      } else if (m.len >= 9 && d[1] == 1) {
         Slot& sl = slots[d[1]];
         portENTER_CRITICAL(&slotMux);
         sl.type = d[2]; memcpy(sl.addr, d + 3, 6); sl.gen = sl.gen + 1;
@@ -587,11 +760,48 @@ void handleMsg(const Msg& m) {
       }
       break;
     case CMD_FORGET:
-      if (m.len >= 2 && d[1] <= 1) {
+      if (m.len >= 2 && d[1] == 0) {
+        portENTER_CRITICAL(&slotMux);
+        prof[act].hrType = 0xFF; memset(prof[act].hrAddr, 0, 6); hrGen = hrGen + 1;
+        portEXIT_CRITICAL(&slotMux);
+        markDirty(); refreshCfgChar();
+      } else if (m.len >= 2 && d[1] == 1) {
         Slot& sl = slots[d[1]];
         portENTER_CRITICAL(&slotMux);
         sl.type = 0xFF; memset(sl.addr, 0, 6); sl.gen = sl.gen + 1;
         portEXIT_CRITICAL(&slotMux);
+        markDirty(); refreshCfgChar();
+      }
+      break;
+    case CMD_PROFILE:
+      if (m.len >= 2 && d[1] < NPROF) {
+        uint8_t n = d[1];
+        // La ceinture portée l'emporte : refus si la ceinture d'un autre profil envoie des mesures
+        bool hrLive = slots[0].connected && slots[0].lastMs && millis() - slots[0].lastMs < STALE_MS;
+        if (hrLive && hrProf != 0xFF && hrProf != n) break;
+        if (!profUsed(n)) { char nm[13]; snprintf(nm, sizeof nm, "Profil %u", n + 1); resetProfile(n, nm); }
+        selectProfile(n, true);
+      }
+      break;
+    case CMD_NAME:
+      if (m.len >= 3 && d[1] < NPROF && profUsed(d[1])) {
+        size_t l = min<size_t>(m.len - 2, 12);
+        memset(prof[d[1]].name, 0, sizeof prof[d[1]].name);
+        memcpy(prof[d[1]].name, d + 2, l);
+        if (!prof[d[1]].name[0]) strcpy(prof[d[1]].name, "?");
+        markDirty(); refreshCfgChar();
+      }
+      break;
+    case CMD_DELPROF:
+      if (m.len >= 2 && d[1] < NPROF && profUsed(d[1])) {
+        int others = 0;
+        for (int i = 0; i < NPROF; i++) if (i != d[1] && profUsed(i)) others++;
+        if (!others) break;                            // on garde au moins un profil
+        portENTER_CRITICAL(&slotMux);
+        resetProfile(d[1], nullptr);
+        hrGen = hrGen + 1;
+        portEXIT_CRITICAL(&slotMux);
+        if (d[1] == act) { uint8_t n = 0; while (!profUsed(n)) n++; selectProfile(n, true); }
         markDirty(); refreshCfgChar();
       }
       break;
@@ -665,11 +875,12 @@ void setup() {
   chCmd   = svc->createCharacteristic(CMD_UUID,   NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   chCfg   = svc->createCharacteristic(CFG_UUID,   NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE);
   chScan  = svc->createCharacteristic(SCAN_UUID,  NIMBLE_PROPERTY::NOTIFY);
+  chProf  = svc->createCharacteristic(PROF_UUID,  NIMBLE_PROPERTY::READ);
   chCmd->setCallbacks(&cmdCB);
   chCfg->setCallbacks(&cmdCB);
   server->start();
   refreshCfgChar();
-  uint8_t st[12]; buildState(st); chState->setValue(st, sizeof st);
+  uint8_t st[15]; buildState(st); chState->setValue(st, sizeof st);
 
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
   adv->enableScanResponse(true);      // AVANT setName : le nom part dans la réponse de scan
@@ -691,6 +902,8 @@ void loop() {
 
   Msg m;
   while (xQueueReceive(cmdQueue, &m, 0) == pdTRUE) handleMsg(m);
+  uint8_t aa = autoAct;
+  if (aa != 0xFF) { autoAct = 0xFF; if (aa < NPROF && profUsed(aa)) selectProfile(aa, false); }
 
   // Résultats de recherche -> téléphone
   while (xQueueReceive(scanQueue, &m, 0) == pdTRUE) {
@@ -718,7 +931,7 @@ void loop() {
   // État -> téléphone (2 fois par seconde)
   if (now - tNotify >= 500) {
     tNotify = now;
-    uint8_t st[12]; buildState(st);
+    uint8_t st[15]; buildState(st);
     chState->setValue(st, sizeof st);
     if (phoneHandle != BLE_HS_CONN_HANDLE_NONE) chState->notify();
   }
